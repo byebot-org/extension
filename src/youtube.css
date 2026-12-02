@@ -31,15 +31,19 @@ html[dark], html[dark-theme], body[dark] {
 /* Report bar on /watch: same shape/typography as YouTube's Subscribe button, in red. */
 #byebot-bar {
   display: inline-flex; align-items: center; align-self: center; flex: none;
-  height: 36px; margin-left: 8px; gap: 8px; box-sizing: border-box;
-}
-#byebot-bar.byebot-mobile-bar {
-  display: flex; width: fit-content; margin: 8px 12px 4px;
+  height: 36px; margin-left: 8px; gap: 6px; box-sizing: border-box;
 }
 #byebot-bar button {
   display: inline-flex; align-items: center; justify-content: center;
-  height: 36px; margin: 0; padding: 0 16px; border: none; border-radius: 18px; cursor: pointer;
-  font: 500 14px/20px Roboto, Arial, sans-serif; white-space: nowrap; box-sizing: border-box;
+  height: 36px; margin: 0; padding: 0 14px; border: none; border-radius: 18px; cursor: pointer;
+  font: 500 13px/18px Roboto, Arial, sans-serif; white-space: nowrap; box-sizing: border-box;
+}
+#byebot-bar.byebot-mobile-bar {
+  height: 32px; margin: 0 0 0 6px; gap: 6px;
+}
+#byebot-bar.byebot-mobile-bar button {
+  height: 32px; padding: 0 12px; border-radius: 16px;
+  font: 500 12px/16px Roboto, Arial, sans-serif;
 }
 #byebot-bar .byebot-report { background: #cc0000; color: #fff; }
 #byebot-bar .byebot-report:hover:not(:disabled) { background: #a80000; }
@@ -76,10 +80,12 @@ html[dark], html[dark-theme], body[dark] {
 }
 body.byebot-automating-menu tp-yt-iron-dropdown,
 body.byebot-automating-menu ytd-popup-container yt-sheet-view-model,
-body.byebot-automating-menu ytm-bottom-sheet-renderer,
 body.byebot-automating-menu bottom-sheet-container,
-body.byebot-automating-menu .bottom-sheet-container {
-  opacity: 0 !important; pointer-events: none !important;
+body.byebot-automating-menu .bottom-sheet-container,
+body.byebot-automating-menu .bottom-sheet-backdrop,
+body.byebot-automating-menu .scrim,
+body.byebot-automating-menu tp-yt-iron-overlay-backdrop {
+  opacity: 0 !important; pointer-events: none !important; transition: none !important;
 }
 .byebot-footer { display: flex; align-items: center; gap: 8px; margin-top: 20px; }
 .byebot-spacer { flex: 1; }
@@ -133,20 +139,36 @@ body.byebot-automating-menu .bottom-sheet-container {
 #byebot-community .byebot-community-human .byebot-community-dot { background: #16a34a; font-size: 14px; }
 
 /* Shorts player: round Report / Human buttons above the Like button */
-#byebot-short { display: flex; flex-direction: column; align-items: center; gap: 16px; width: 48px; margin-bottom: 16px; }
-#byebot-short .byebot-short-item { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+#byebot-short { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 48px; margin-bottom: 10px; position: relative; z-index: 10; }
+#byebot-short .byebot-short-item { display: flex; flex-direction: column; align-items: center; gap: 3px; }
 #byebot-short .byebot-short-btn {
   position: relative; display: flex; align-items: center; justify-content: center;
   width: 48px; height: 48px; padding: 0; border: none; border-radius: 50%; cursor: pointer;
   background: var(--bb-chip); color: var(--bb-text); transition: background 0.15s;
 }
 #byebot-short .byebot-short-btn:hover:not(:disabled) { background: var(--bb-layer-hover); }
-#byebot-short .byebot-short-btn svg { width: 26px; height: 26px; }
-#byebot-short .byebot-short-report { color: #cc0000; }
-#byebot-short .byebot-short-report.byebot-selected { background: #cc0000; color: #fff; }
-#byebot-short .byebot-short-human.byebot-selected { background: #16a34a; color: #fff; }
+#byebot-short .byebot-short-btn svg { width: 24px; height: 24px; }
+#byebot-short .byebot-short-report { color: #e11d48; }
+#byebot-short .byebot-short-report.byebot-selected { background: rgba(204, 0, 0, 0.85); color: #fff; }
+#byebot-short .byebot-short-human.byebot-selected { background: rgba(22, 163, 74, 0.85); color: #fff; }
 #byebot-short .byebot-short-btn:disabled { opacity: 0.6; cursor: default; }
-#byebot-short .byebot-short-label { min-height: 16px; font: 400 12px/16px Roboto, Arial, sans-serif; color: var(--bb-text); }
+#byebot-short .byebot-short-label { font: 500 12px/14px Roboto, Arial, sans-serif; color: var(--bb-text); }
+#byebot-short .byebot-short-label:empty { display: none; }
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short {
+  gap: 8px; width: 40px; margin-bottom: 8px;
+}
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short .byebot-short-btn {
+  width: 40px; height: 40px; background: rgba(0, 0, 0, 0.22); color: #fff;
+}
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short .byebot-short-btn svg {
+  width: 22px; height: 22px;
+}
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short .byebot-short-report { color: #ff6b6b; }
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short .byebot-short-report.byebot-selected { background: rgba(204, 0, 0, 0.85); color: #fff; }
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short .byebot-short-human.byebot-selected { background: rgba(22, 163, 74, 0.85); color: #fff; }
+reel-action-bar-view-model.ytwReelActionBarViewModelHostMobile #byebot-short .byebot-short-label {
+  font-size: 11px; color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
 #byebot-short .byebot-short-pip {
   position: absolute; top: -3px; right: -3px; display: none; min-width: 18px; height: 18px; padding: 0 3px; box-sizing: border-box;
   border-radius: 9px; text-align: center; color: #fff; font: 800 9px/18px Roboto, Arial, sans-serif; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);

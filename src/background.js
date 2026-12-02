@@ -1,7 +1,7 @@
 // Service worker / background script. Owns all network access and the session token.
 const api = globalThis.browser ?? globalThis.chrome;
 
-const API_BASE = 'https://byebot-backend.ronaldzav.workers.dev';
+const API_BASE = 'https://api.byebot.org';
 const LOGIN_URL = 'https://byebot.org/login?source=extension';
 const MAX_BATCH = 100;
 

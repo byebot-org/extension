@@ -85,6 +85,7 @@
   let mode = 'hide'; // regular videos: 'hide' | 'mark' | 'off'
   let shortsMode = 'mark'; // Shorts: 'skip' | 'mark' | 'off'
   let dontRecommend = true; // also trigger YouTube's "Don't recommend channel" when reporting
+  let signedInCached = null;
   let suppressMenuInject = false;
   let scanTimer = null;
 
@@ -188,9 +189,13 @@
   }
 
   // ---- voting -----------------------------------------------------------
+  const voteSeq = new Map(); // videoId -> monotonic counter to ignore stale API responses
+
   async function requireSignIn() {
+    if (signedInCached === true) return true;
     const { signedIn } = await send({ type: 'getState' });
-    if (signedIn) return true;
+    signedInCached = Boolean(signedIn);
+    if (signedInCached) return true;
     toast(tr('signInToReport'));
     await send({ type: 'openLogin' });
     return false;
@@ -210,27 +215,82 @@
     refreshMenuItems();
   }
 
+  function applyOptimisticVote(videoId, nextVote) {
+    const prev = myVotes.get(videoId);
+    myVotes.set(videoId, nextVote);
+    if (nextVote?.verdict === 'human') shownAnyway.add(videoId);
+    else shownAnyway.delete(videoId);
+    const counts = { ...(videoVotes.get(videoId) ?? { bot: 0, human: 0 }) };
+    if (prev?.verdict === 'bot') counts.bot = Math.max(0, counts.bot - 1);
+    if (prev?.verdict === 'human') counts.human = Math.max(0, counts.human - 1);
+    if (nextVote?.verdict === 'bot') counts.bot += 1;
+    if (nextVote?.verdict === 'human') counts.human += 1;
+    videoVotes.set(videoId, counts);
+    updateBar();
+    updateCommunityBadge();
+    refreshMenuItems();
+  }
+
+  function rollbackVote(videoId, prevVote, prevCounts, prevShown) {
+    if (prevVote === undefined) myVotes.delete(videoId);
+    else myVotes.set(videoId, prevVote);
+    if (prevCounts === undefined) videoVotes.delete(videoId);
+    else videoVotes.set(videoId, prevCounts);
+    if (prevShown) shownAnyway.add(videoId);
+    else shownAnyway.delete(videoId);
+    updateBar();
+    updateCommunityBadge();
+    refreshMenuItems();
+  }
+
   function fail(res) {
-    if (res?.error === 'not_signed_in') { toast(tr('signInToReport')); send({ type: 'openLogin' }); }
-    else toast(tr(res?.error === 'rate_limited' ? 'rateLimited' : 'failed'));
+    if (res?.error === 'not_signed_in') {
+      signedInCached = false;
+      toast(tr('signInToReport'));
+      send({ type: 'openLogin' });
+    } else {
+      toast(tr(res?.error === 'rate_limited' ? 'rateLimited' : 'failed'));
+    }
     return false;
   }
 
   async function submitVote(videoId, channelId, verdict, reasons = []) {
-    const res = await send({ type: 'report', videoId, verdict, reasons });
-    if (res?.error) return fail(res);
-    myVotes.set(videoId, { verdict, reasons });
-    afterVoteChange(videoId, channelId, res);
+    const seq = (voteSeq.get(videoId) ?? 0) + 1;
+    voteSeq.set(videoId, seq);
+    const prevVote = myVotes.get(videoId);
+    const prevCounts = videoVotes.get(videoId) ? { ...videoVotes.get(videoId) } : undefined;
+    const prevShown = shownAnyway.has(videoId);
+
+    applyOptimisticVote(videoId, { verdict, reasons });
     toast(tr('thanks'));
+
+    const res = await send({ type: 'report', videoId, verdict, reasons });
+    if (voteSeq.get(videoId) !== seq) return !res?.error;
+    if (res?.error) {
+      rollbackVote(videoId, prevVote, prevCounts, prevShown);
+      return fail(res);
+    }
+    afterVoteChange(videoId, channelId, res);
     return true;
   }
 
   async function withdrawVote(videoId, channelId) {
-    const res = await send({ type: 'withdraw', videoId });
-    if (res?.error) return fail(res);
-    myVotes.set(videoId, null);
-    afterVoteChange(videoId, channelId, res);
+    const seq = (voteSeq.get(videoId) ?? 0) + 1;
+    voteSeq.set(videoId, seq);
+    const prevVote = myVotes.get(videoId);
+    const prevCounts = videoVotes.get(videoId) ? { ...videoVotes.get(videoId) } : undefined;
+    const prevShown = shownAnyway.has(videoId);
+
+    applyOptimisticVote(videoId, null);
     toast(tr('removed'));
+
+    const res = await send({ type: 'withdraw', videoId });
+    if (voteSeq.get(videoId) !== seq) return !res?.error;
+    if (res?.error) {
+      rollbackVote(videoId, prevVote, prevCounts, prevShown);
+      return fail(res);
+    }
+    afterVoteChange(videoId, channelId, res);
     return true;
   }
 
@@ -314,13 +374,16 @@
 
   function openVisibleDropdown() {
     for (const dd of document.querySelectorAll(MENU_CONTAINERS)) {
-      if (dd.getBoundingClientRect().width >= 50) return dd;
+      if (dd.hasAttribute('hidden') || dd.getAttribute('aria-hidden') === 'true') continue;
+      const r = dd.getBoundingClientRect();
+      if (r.width >= 50 && r.height >= 50) return dd;
     }
     return null;
   }
 
-  async function dontRecommendChannel(source) {
+  async function dontRecommendChannel(source, guardShortId = null) {
     if (!source) return false;
+    if (guardShortId && shortsPageId() !== guardShortId) return false;
     const container = source.container?.isConnected ? source.container : null;
     const wasHidden = container?.classList.contains('byebot-hidden');
     if (wasHidden) container.classList.remove('byebot-hidden');
@@ -336,6 +399,7 @@
     try {
       closeMenu();
       await new Promise((r) => setTimeout(r, 20));
+      if (guardShortId && shortsPageId() !== guardShortId) return false;
       menuBtn.click();
       for (let i = 0; i < 15; i++) {
         await new Promise((r) => setTimeout(r, 40));
@@ -352,8 +416,11 @@
         if (dd.querySelector(MENU_ITEMS)) break;
       }
     } finally {
-      if (!clicked && openVisibleDropdown()) closeMenu();
-      await new Promise((r) => setTimeout(r, 50));
+      for (let i = 0; i < 8 && openVisibleDropdown(); i++) {
+        closeMenu();
+        await new Promise((r) => setTimeout(r, 35));
+      }
+      await new Promise((r) => setTimeout(r, 60));
       document.body.classList.remove('byebot-automating-menu');
       suppressMenuInject = false;
       if (wasHidden && container?.isConnected) {
@@ -426,22 +493,24 @@
     const footer = el('div', 'byebot-footer');
     if (hasReport) {
       const remove = el('button', 'byebot-btn byebot-danger', tr('remove'));
-      remove.onclick = async () => { remove.disabled = true; if (await withdrawVote(videoId, channelId)) closeDialog(); else remove.disabled = false; };
+      remove.onclick = () => {
+        closeDialog();
+        withdrawVote(videoId, channelId);
+      };
       footer.append(remove);
     }
     footer.append(el('span', 'byebot-spacer'));
     const cancel = el('button', 'byebot-btn', tr('cancel'));
     cancel.onclick = closeDialog;
     submit.onclick = async () => {
-      submit.disabled = true;
+      const reasons = [...selected];
       const shouldDontRecommend = Boolean(menuSource && dontRecommendBox?.checked);
+      closeDialog();
       if (shouldDontRecommend) deferSkip = true;
+      const votePromise = submitVote(videoId, channelId, 'bot', reasons);
       try {
-        if (await submitVote(videoId, channelId, 'bot', [...selected])) {
-          closeDialog();
-          if (shouldDontRecommend) await dontRecommendChannel(menuSource);
-        } else {
-          submit.disabled = false;
+        if (shouldDontRecommend) {
+          await dontRecommendChannel(menuSource, source?.isShort ? videoId : null);
         }
       } finally {
         if (deferSkip) {
@@ -449,6 +518,7 @@
           scheduleScan(true);
         }
       }
+      await votePromise;
     };
     footer.append(cancel, submit);
 
@@ -695,12 +765,29 @@
     if (desktopOwner && !desktopOwner.closest('[hidden]')) {
       const link = desktopOwner.querySelector('ytd-channel-name a, a[href*="/@"], a[href*="/channel/UC"]');
       const sub = desktopOwner.querySelector('#subscribe-button') ?? document.querySelector('ytd-watch-metadata #subscribe-button');
-      return { owner: desktopOwner, channelId: link ? idFromHref(link.getAttribute('href')) : null, sub, mobile: false };
+      return {
+        owner: desktopOwner,
+        channelId: link ? idFromHref(link.getAttribute('href')) : null,
+        sub,
+        anchor: sub,
+        communityAnchor: document.querySelector('ytd-watch-metadata #top-row') ?? desktopOwner,
+        mobile: false,
+      };
     }
-    const mobileOwner = document.querySelector('ytm-slim-owner-renderer');
-    if (mobileOwner && !mobileOwner.closest('[hidden]')) {
-      const link = mobileOwner.querySelector('a[href*="/@"], a[href*="/channel/UC"]');
-      return { owner: mobileOwner, channelId: link ? idFromHref(link.getAttribute('href')) : null, sub: null, mobile: true };
+    const mobileMeta = document.querySelector('ytm-slim-video-metadata-section-renderer, ytm-slim-owner-renderer');
+    if (mobileMeta && !mobileMeta.closest('[hidden]')) {
+      const link = mobileMeta.querySelector('a.slim-video-owner-icon, a[href*="/@"], a[href*="/channel/UC"]');
+      const actionBar = mobileMeta.querySelector('ytm-slim-video-action-bar-renderer');
+      const actionsRow = mobileMeta.querySelector('.slim-video-action-bar-actions');
+      const mobileSub = actionsRow?.querySelector('.slim-subscribe-button, ytm-subscribe-button-renderer');
+      return {
+        owner: actionsRow ?? mobileMeta,
+        channelId: link ? idFromHref(link.getAttribute('href')) : null,
+        sub: mobileSub ?? null,
+        anchor: mobileSub ?? (actionsRow?.firstElementChild ?? actionBar ?? mobileMeta),
+        communityAnchor: actionBar ?? mobileMeta,
+        mobile: true,
+      };
     }
     return null;
   }
@@ -711,9 +798,7 @@
     let row = document.getElementById('byebot-community');
     if (!row && create) {
       const ctx = watchContext();
-      const anchor = ctx?.mobile
-        ? (document.getElementById('byebot-mod-bar') ?? document.getElementById('byebot-bar') ?? ctx.owner)
-        : (document.querySelector('ytd-watch-metadata #top-row') ?? ctx?.owner);
+      const anchor = ctx?.communityAnchor;
       if (!anchor) return null;
       row = el('div', ctx?.mobile ? 'byebot-mobile-community' : '');
       row.id = 'byebot-community';
@@ -743,13 +828,17 @@
   }
 
   async function loadVideoStats(videoId) {
+    const seqBefore = voteSeq.get(videoId) ?? 0;
     const res = await send({ type: 'videoStats', videoId });
+    if ((voteSeq.get(videoId) ?? 0) !== seqBefore) return;
     if (res && !res.error) { videoVotes.set(videoId, { bot: res.bot, human: res.human }); updateCommunityBadge(); }
   }
 
   async function loadMyVote(videoId) {
     if (myVotes.has(videoId)) return;
+    const seqBefore = voteSeq.get(videoId) ?? 0;
     const res = await send({ type: 'myVote', videoId });
+    if ((voteSeq.get(videoId) ?? 0) !== seqBefore) return;
     if (!res?.error) { myVotes.set(videoId, res.vote); updateBar(); }
   }
 
@@ -760,11 +849,10 @@
     openReportDialog(videoId, getChannel(), isBot ? v.reasons : [], isBot, typeof getSource === 'function' ? getSource() : getSource);
   }
 
-  async function onHumanClick(videoId, getChannel, btn) {
+  async function onHumanClick(videoId, getChannel) {
     if (!(await requireSignIn())) return;
-    btn.disabled = true;
-    await (myVotes.get(videoId)?.verdict === 'human' ? withdrawVote(videoId, getChannel()) : submitVote(videoId, getChannel(), 'human'));
-    btn.disabled = false;
+    if (myVotes.get(videoId)?.verdict === 'human') withdrawVote(videoId, getChannel());
+    else submitVote(videoId, getChannel(), 'human');
   }
 
   /** Report / Human buttons for a video on watch pages. */
@@ -784,11 +872,27 @@
 
   // ---- Shorts player ----------------------------------------------------
   const shortsPageId = () => location.pathname.match(/^\/shorts\/([\w-]{11})/)?.[1] ?? null;
-  const activeReel = () => document.querySelector('ytd-reel-video-renderer[is-active], ytm-reel-video-renderer[is-active]')
-    ?? document.querySelector('ytd-reel-video-renderer, ytm-reel-video-renderer');
+  function activeReel() {
+    const active = document.querySelector('ytd-reel-video-renderer[is-active], ytm-reel-video-renderer[is-active]');
+    if (active) return active;
+    const candidates = document.querySelectorAll('ytd-reel-video-renderer, ytm-reel-video-renderer, ytm-reel-player-overlay-renderer, shorts-page');
+    let fallback = null;
+    for (const c of candidates) {
+      if (c.closest('[hidden]')) continue;
+      const probe = c.querySelector('like-button-view-model, #like-button, reel-action-bar-view-model') ?? c;
+      const r = probe.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      if (!fallback) fallback = c;
+      if (r.top >= -20 && r.bottom <= window.innerHeight + 20 && r.left >= -20 && r.right <= window.innerWidth + 20) return c;
+    }
+    return fallback;
+  }
   function reelChannel(reel) {
-    const a = reel?.querySelector('yt-reel-channel-bar-view-model a[href*="/@"], ytm-reel-channel-bar-view-model a[href*="/@"], a[href*="/@"], a[href*="/channel/UC"]');
-    return a ? idFromHref(a.getAttribute('href')) : null;
+    if (!reel) return null;
+    const a = reel.querySelector('yt-reel-channel-bar-view-model a[href*="/@"], ytm-reel-channel-bar-view-model a[href*="/@"], a[href*="/@"], a[href*="/channel/UC"]');
+    if (a) return idFromHref(a.getAttribute('href'));
+    const txt = reel.querySelector('yt-reel-channel-bar-view-model a, ytm-reel-channel-bar-view-model a')?.textContent?.trim();
+    return txt && /^@[\p{L}\p{N}._-]{3,30}$/u.test(txt) ? txt.toLowerCase() : null;
   }
 
   let skippedFor = null;
@@ -797,15 +901,17 @@
   function maybeSkipShort(videoId, channelId) {
     if (deferSkip || shortsMode !== 'skip' || skippedFor === videoId || shownAnyway.has(videoId)) return;
     if (!isFlagged({ channelId, videoId })) return;
+    const isMobile = location.hostname === 'm.youtube.com';
+    const skippedMsg = tr(isMobile ? 'shortsSkippedMobile' : 'shortsSkipped');
     const btn = document.querySelector('#navigation-button-down button, button[aria-label*="Next" i], button[aria-label*="Siguiente" i], .reel-next-button button');
     if (btn && !btn.disabled) {
       skippedFor = videoId;
       btn.click();
-      toast(tr('shortsSkipped'));
-    } else if (location.hostname === 'm.youtube.com') {
+      toast(skippedMsg);
+    } else if (isMobile) {
       skippedFor = videoId;
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
-      toast(tr('shortsSkipped'));
+      toast(skippedMsg);
     }
   }
 
@@ -825,13 +931,12 @@
       wrap.append(btn, el('span', 'byebot-short-label'));
       return wrap;
     };
-    let humanBtn = null;
     const reportItem = item('report', 'maybe', () => onReportClick(videoId, getChannel, () => {
+      if (location.hostname === 'm.youtube.com') return null;
       const reel = activeReel();
-      return { container: reel, menuBtn: findMenuBtn(reel) };
+      return { container: reel, menuBtn: findMenuBtn(reel), isShort: true };
     }));
-    const humanItem = item('human', 'human', () => onHumanClick(videoId, getChannel, humanBtn));
-    humanBtn = humanItem.querySelector('button');
+    const humanItem = item('human', 'human', () => onHumanClick(videoId, getChannel));
     box.append(reportItem, humanItem);
     return box;
   }
@@ -901,15 +1006,14 @@
     const ctx = watchContext();
     if (!ctx || !videoId || !/^[\w-]{11}$/.test(videoId)) return removeBar();
 
-    const { owner, channelId, sub, mobile } = ctx;
-    const anchor = mobile ? owner : sub;
+    const { owner, channelId, sub, anchor, mobile } = ctx;
     if (old?.isConnected && old.dataset.video === videoId && (!anchor || old.previousElementSibling === anchor)) return;
     removeBar();
 
     const bar = makeBar(videoId, () => channelId);
     if (mobile) bar.classList.add('byebot-mobile-bar');
-    if (mobile) owner.after(bar);
-    else sub ? sub.after(bar) : owner.append(bar);
+    if (anchor) anchor.after(bar);
+    else owner.append(bar);
     updateBar();
     updateCommunityBadge();
     loadMyVote(videoId);
@@ -917,8 +1021,8 @@
   }
 
   // ---- three-dot menu: add "Report" / "Human" -----------------------------
-  const MENU_BTN = '.ytLockupMetadataViewModelMenuButton button, .shortsLockupViewModelHostOutsideMetadataMenu button, #menu-button button, ytd-menu-renderer button, ytd-menu-renderer yt-icon-button, ytm-menu-renderer button, .media-item-menu button, ytm-video-with-context-renderer button[aria-haspopup="menu"], ytm-reel-video-renderer button[aria-haspopup="menu"]';
-  const MENU_CONTAINERS = 'tp-yt-iron-dropdown, ytd-popup-container yt-sheet-view-model, ytm-bottom-sheet-renderer, bottom-sheet-container, .bottom-sheet-container';
+  const MENU_BTN = '.ytLockupMetadataViewModelMenuButton button, .shortsLockupViewModelHostOutsideMetadataMenu button, #menu-button button, ytd-menu-renderer button, ytd-menu-renderer yt-icon-button, ytm-menu button, ytm-menu-renderer button, .YtmCompactMediaItemMenu button, .media-item-menu button, ytm-reel-player-overlay-renderer ytm-bottom-sheet-renderer button, ytm-video-with-context-renderer button[aria-haspopup="menu"], ytm-reel-video-renderer button[aria-haspopup="menu"]';
+  const MENU_CONTAINERS = 'tp-yt-iron-dropdown, ytd-popup-container yt-sheet-view-model, bottom-sheet-container:not([hidden]), .bottom-sheet-container:not([hidden])';
   const MENU_LISTS = 'yt-list-view-model, tp-yt-paper-listbox#items, ytd-menu-popup-renderer #items, ytm-menu-popup-renderer, .bottom-sheet-media-menu, ytm-bottom-sheet-renderer [role="menu"]';
   const MENU_ITEMS = 'yt-list-item-view-model, ytd-menu-service-item-renderer, tp-yt-paper-item, ytm-menu-item, ytm-menu-service-item-renderer, [role="menuitem"]';
   let menuTarget = null; // { videoId, channelId, container, menuBtn, ts } of the video whose menu was just opened
@@ -934,17 +1038,21 @@
       const info = cardInfo(card);
       target = { videoId: info.videoId, channelId: info.channelId, container: card, menuBtn: btn };
     } else if (btn.closest('ytd-watch-metadata, ytm-slim-video-metadata-section-renderer, ytm-slim-video-action-bar-renderer') && location.pathname === '/watch') {
-      const link = document.querySelector('ytd-watch-metadata #owner ytd-channel-name a, ytm-slim-owner-renderer a[href*="/@"], ytm-slim-owner-renderer a[href*="/channel/UC"]');
+      const link = document.querySelector('ytd-watch-metadata #owner ytd-channel-name a, ytm-slim-video-metadata-section-renderer a.slim-video-owner-icon, ytm-slim-video-metadata-section-renderer a[href*="/@"], ytm-slim-video-metadata-section-renderer a[href*="/channel/UC"]');
       target = { videoId: new URLSearchParams(location.search).get('v'), channelId: link ? idFromHref(link.getAttribute('href')) : null, container: null, menuBtn: null };
-    } else if (btn.closest('ytd-reel-video-renderer, ytm-reel-video-renderer')) {
-      target = { videoId: shortsPageId(), channelId: reelChannel(activeReel()), container: activeReel(), menuBtn: btn };
+    } else if (btn.closest('ytd-reel-video-renderer, ytm-reel-video-renderer, ytm-reel-player-overlay-renderer, shorts-video, shorts-page')) {
+      const reel = activeReel();
+      target = { videoId: shortsPageId(), channelId: reelChannel(reel), container: reel, menuBtn: btn, isShort: true };
     }
     menuTarget = target?.videoId ? { ...target, ts: Date.now() } : null;
   }
   document.addEventListener('click', onMenuOpenClick, true);
 
   function closeMenu() {
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+    for (const target of [document.activeElement, openVisibleDropdown(), document]) {
+      target?.dispatchEvent?.(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true }));
+      target?.dispatchEvent?.(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true }));
+    }
     document.querySelector('.bottom-sheet-backdrop, .scrim, tp-yt-iron-overlay-backdrop')?.click();
   }
 
@@ -973,8 +1081,11 @@
       e.stopPropagation();
       closeMenu();
       const getChannel = () => target.channelId;
-      if (kind === 'report') await onReportClick(target.videoId, getChannel, { container: target.container, menuBtn: target.menuBtn });
-      else await onHumanClick(target.videoId, getChannel, { disabled: false });
+      const src = (target.isShort && location.hostname === 'm.youtube.com')
+        ? null
+        : { container: target.container, menuBtn: target.menuBtn, isShort: Boolean(target.isShort) };
+      if (kind === 'report') await onReportClick(target.videoId, getChannel, src);
+      else await onHumanClick(target.videoId, getChannel);
     };
     row.onclick = run;
     row.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); run(e); } };
@@ -984,8 +1095,9 @@
   function injectMenuItems() {
     if (suppressMenuInject || !menuTarget || Date.now() - menuTarget.ts > 6000) return;
     for (const dd of document.querySelectorAll(MENU_CONTAINERS)) {
+      if (dd.hasAttribute('hidden') || dd.getAttribute('aria-hidden') === 'true') continue;
       const r = dd.getBoundingClientRect();
-      if (r.width < 50 || dd.querySelector('.byebot-menu-item')) continue; // closed, or already done
+      if (r.width < 50 || r.height < 50 || dd.querySelector('.byebot-menu-item')) continue; // closed, or already done
       const list = dd.querySelector(MENU_LISTS);
       if (!list) continue;
       // At the top: YouTube sizes the menu when it opens, so rows added at the end could end up
@@ -1022,16 +1134,20 @@
       dontRecommend = changes.dontRecommend.newValue ?? true;
     }
     if (changes.session) { // signed in or out: votes belong to the previous session
+      const s = changes.session.newValue;
+      signedInCached = Boolean(s && s.expiresAt >= Date.now() / 1000);
       myVotes.clear();
+      voteSeq.clear();
       document.getElementById('byebot-bar')?.remove();
       scheduleScan(true);
     }
   });
 
-  api.storage.local.get(['mode', 'shortsMode', 'dontRecommend', CACHE_KEY]).then(({ mode: m, shortsMode: sm, dontRecommend: dr, [CACHE_KEY]: saved }) => {
+  api.storage.local.get(['mode', 'shortsMode', 'dontRecommend', 'session', CACHE_KEY]).then(({ mode: m, shortsMode: sm, dontRecommend: dr, session: s, [CACHE_KEY]: saved }) => {
     mode = m ?? 'hide';
     shortsMode = sm ?? 'mark';
     dontRecommend = dr ?? true;
+    signedInCached = Boolean(s && s.expiresAt >= Date.now() / 1000);
     for (const [k, [label, ts, stats]] of Object.entries(saved?.ch ?? {})) chCache.set(k, { label, ts, stats });
     for (const [k, [label, ts]] of Object.entries(saved?.vid ?? {})) vidCache.set(k, { label, ts });
     observer = new MutationObserver(() => scheduleScan());

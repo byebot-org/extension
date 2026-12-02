@@ -13,7 +13,7 @@
     "storage"
   ],
   "host_permissions": [
-    "https://byebot-backend.ronaldzav.workers.dev/*"
+    "https://api.byebot.org/*"
   ],
   "background": {
     "service_worker": "src/background.js"

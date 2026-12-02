@@ -2,7 +2,7 @@
 
 > **Say goodbye to AI slop on YouTube.** Community-driven labels and filtering for YouTube videos, Shorts, and channels across desktop (`www.youtube.com`) and mobile (`m.youtube.com`).
 
-This repository contains the **open-source browser extension** (Manifest V3) for Chrome, Brave, Edge, and Firefox. It connects to the hosted ByeBot API (`https://byebot-backend.ronaldzav.workers.dev`) and sign-in portal (`https://byebot.org/login`).
+This repository contains the **open-source browser extension** (Manifest V3) for Chrome, Brave, Edge, and Firefox. It connects to the hosted ByeBot API (`https://api.byebot.org`) and sign-in portal (`https://byebot.org/login`).
 
 ---
 
