@@ -14,7 +14,18 @@ for (const target of ['chrome', 'firefox']) {
   const m = structuredClone(base);
   if (target === 'firefox') {
     m.background = { scripts: ['src/background.js'] };
-    m.browser_specific_settings = { gecko: { id: 'extension@byebot.org', strict_min_version: '128.0' } };
+    m.browser_specific_settings = {
+      gecko: {
+        id: 'extension@byebot.org',
+        strict_min_version: '140.0',
+        data_collection_permissions: {
+          required: ['websiteContent', 'authenticationInfo'],
+        },
+      },
+      gecko_android: {
+        strict_min_version: '142.0',
+      },
+    };
   }
   writeFileSync(`${dir}/manifest.json`, JSON.stringify(m, null, 2) + '\n');
 }
