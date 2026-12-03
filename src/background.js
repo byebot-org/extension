@@ -59,19 +59,43 @@ async function videoStats(videoId) {
 const myVote = (videoId) => authed(`/v1/reports/mine?videoId=${encodeURIComponent(videoId)}`, undefined, 'GET');
 const withdraw = (videoId) => authed(`/v1/reports?videoId=${encodeURIComponent(videoId)}`, undefined, 'DELETE');
 
+const isPopupSender = (sender) =>
+  sender?.id === api.runtime.id
+  && !sender.tab
+  && typeof sender.url === 'string'
+  && sender.url.startsWith(api.runtime.getURL(''));
+
+const isYouTubeSender = (sender) =>
+  sender?.id === api.runtime.id
+  && Boolean(sender.tab)
+  && typeof sender.url === 'string'
+  && /^https:\/\/(www|m)\.youtube\.com\//.test(sender.url);
+
+const isAllowedAppSender = (sender) => isPopupSender(sender) || isYouTubeSender(sender);
+
 const handlers = {
-  lookup: (m) => lookup(m.ids, m.videos),
-  report: (m) => report(m.videoId, m.verdict, m.reasons),
-  videoStats: (m) => videoStats(m.videoId),
-  myVote: (m) => myVote(m.videoId),
-  withdraw: (m) => withdraw(m.videoId),
-  getState: async () => {
+  lookup: (m, s) => (isAllowedAppSender(s) ? lookup(m.ids, m.videos) : Promise.resolve({ error: 'forbidden' })),
+  report: (m, s) => (isAllowedAppSender(s) ? report(m.videoId, m.verdict, m.reasons) : Promise.resolve({ error: 'forbidden' })),
+  videoStats: (m, s) => (isAllowedAppSender(s) ? videoStats(m.videoId) : Promise.resolve({ error: 'forbidden' })),
+  myVote: (m, s) => (isAllowedAppSender(s) ? myVote(m.videoId) : Promise.resolve({ error: 'forbidden' })),
+  withdraw: (m, s) => (isAllowedAppSender(s) ? withdraw(m.videoId) : Promise.resolve({ error: 'forbidden' })),
+  getState: async (_m, s) => {
+    if (!isAllowedAppSender(s)) return { error: 'forbidden' };
     const [session, { mode, shortsMode }] = await Promise.all([getSession(), api.storage.local.get(['mode', 'shortsMode'])]);
     return { signedIn: !!session, mode: mode ?? 'hide', shortsMode: shortsMode ?? 'skip' };
   },
-  openLogin: async () => { await api.tabs.create({ url: LOGIN_URL }); return {}; },
-  signOut: async () => { await api.storage.local.remove('session'); return {}; },
-  deleteAccount: async () => {
+  openLogin: async (_m, s) => {
+    if (!isAllowedAppSender(s)) return { error: 'forbidden' };
+    await api.tabs.create({ url: LOGIN_URL });
+    return {};
+  },
+  signOut: async (_m, s) => {
+    if (!isPopupSender(s)) return { error: 'forbidden' };
+    await api.storage.local.remove('session');
+    return {};
+  },
+  deleteAccount: async (_m, s) => {
+    if (!isPopupSender(s)) return { error: 'forbidden' };
     const session = await getSession();
     if (!session) return { error: 'not_signed_in' };
     const res = await fetch(API_BASE + '/v1/me', { method: 'DELETE', headers: { Authorization: `Bearer ${session.token}` } });
@@ -80,14 +104,22 @@ const handlers = {
   },
   // Sent by login-bridge.js after byebot.org/login completes Google sign-in.
   authToken: async (m, sender) => {
-    if (!sender.url || new URL(sender.url).origin !== 'https://byebot.org') return { error: 'forbidden' };
-    if (typeof m.token !== 'string' || typeof m.expiresAt !== 'number') return { error: 'bad_payload' };
+    if (sender?.id !== api.runtime.id || !sender.tab || !sender.url) return { error: 'forbidden' };
+    let u;
+    try { u = new URL(sender.url); } catch { return { error: 'forbidden' }; }
+    if (u.origin !== 'https://byebot.org' || (u.pathname !== '/login' && !u.pathname.startsWith('/login/'))) {
+      return { error: 'forbidden' };
+    }
+    if (typeof m.token !== 'string' || !m.token || m.token.length > 4096 || typeof m.expiresAt !== 'number') {
+      return { error: 'bad_payload' };
+    }
     await api.storage.local.set({ session: { token: m.token, expiresAt: m.expiresAt } });
     return {};
   },
 };
 
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (sender?.id !== api.runtime.id) return false;
   const h = handlers[msg?.type];
   if (!h) return false;
   h(msg, sender).then(sendResponse, () => sendResponse({ error: 'internal' }));

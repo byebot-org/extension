@@ -8,11 +8,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # needed to attach files to a GitHub Release
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -23,26 +25,36 @@ jobs:
       - name: Syntax check
         run: for f in src/*.js scripts/*.mjs; do node --check "$f"; done
 
-      - name: Read version
+      - name: Read and validate version
         id: meta
-        run: echo "version=$(node -p "require('./manifest.json').version")" >> "$GITHUB_OUTPUT"
+        run: |
+          V=$(node -p "require('./manifest.json').version")
+          if [[ ! "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid semver in manifest.json: $V"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
 
       - name: Tag must match manifest version
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MANIFEST_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          if [ "${GITHUB_REF_NAME#v}" != "${{ steps.meta.outputs.version }}" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match manifest version ${{ steps.meta.outputs.version }}"; exit 1
+          if [ "${GITHUB_REF_NAME#v}" != "$MANIFEST_VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match manifest version $MANIFEST_VERSION"
+            exit 1
           fi
 
       - name: Build per-browser bundles
         run: node scripts/build.mjs
 
       - name: Package zips
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          V=${{ steps.meta.outputs.version }}
           mkdir -p out
-          (cd dist/chrome  && zip -r -q ../../out/byebot-chrome-$V.zip .)
-          (cd dist/firefox && zip -r -q ../../out/byebot-firefox-$V.zip .)
+          (cd dist/chrome  && zip -r -q "../../out/byebot-chrome-$VERSION.zip" .)
+          (cd dist/firefox && zip -r -q "../../out/byebot-firefox-$VERSION.zip" .)
           ls -l out
 
       - uses: actions/upload-artifact@v4
@@ -51,8 +63,19 @@ jobs:
           path: out/*.zip
           if-no-files-found: error
 
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: byebot-extension-${{ needs.build.outputs.version }}
+          path: out
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: out/*.zip
