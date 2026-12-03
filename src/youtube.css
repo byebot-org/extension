@@ -139,7 +139,7 @@ body.byebot-automating-menu tp-yt-iron-overlay-backdrop {
 #byebot-community .byebot-community-human .byebot-community-dot { background: #16a34a; font-size: 14px; }
 
 /* Shorts player: round Report / Human buttons above the Like button */
-#byebot-short { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 48px; margin-bottom: 10px; position: relative; z-index: 10; }
+#byebot-short { display: flex; flex-direction: column; align-items: center; flex: none; gap: 10px; width: 48px; margin-bottom: 10px; position: relative; z-index: 10; }
 #byebot-short .byebot-short-item { display: flex; flex-direction: column; align-items: center; gap: 3px; }
 #byebot-short .byebot-short-btn {
   position: relative; display: flex; align-items: center; justify-content: center;

@@ -11,6 +11,7 @@
     'ytd-grid-video-renderer',
     'yt-lockup-view-model',
     'ytm-shorts-lockup-view-model',
+    'ytm-shorts-lockup-view-model-v2',
     'ytd-reel-item-renderer',
     'ytm-rich-item-renderer',
     'ytm-video-with-context-renderer',
@@ -83,11 +84,14 @@
   }
   const shownAnyway = new Set(); // video ids (or channel ids if no video id) the user revealed this session
   let mode = 'hide'; // regular videos: 'hide' | 'mark' | 'off'
-  let shortsMode = 'mark'; // Shorts: 'skip' | 'mark' | 'off'
+  let shortsMode = 'skip'; // Shorts: 'skip' | 'mark' | 'off'
   let dontRecommend = true; // also trigger YouTube's "Don't recommend channel" when reporting
   let signedInCached = null;
   let suppressMenuInject = false;
   let scanTimer = null;
+  let skipRetryTimer = null;
+  let shortsWatchTimer = null;
+  let lastHref = location.href;
 
   // Use YouTube's UI language, which is what the user is reading.
   const tr = (key, vars) => t(key, detectLang(document.documentElement.lang || navigator.language), vars);
@@ -103,12 +107,16 @@
     observer?.disconnect();
     if (navHandler) {
       document.removeEventListener('yt-navigate-finish', navHandler);
+      document.removeEventListener('yt-page-data-updated', navHandler);
       window.removeEventListener('state-navigateend', navHandler);
+      window.removeEventListener('popstate', navHandler);
     }
     document.removeEventListener('click', onMenuOpenClick, true);
     clearTimeout(scanTimer);
     clearTimeout(persistTimer);
-    scanTimer = persistTimer = null;
+    clearTimeout(skipRetryTimer);
+    clearInterval(shortsWatchTimer);
+    scanTimer = persistTimer = skipRetryTimer = shortsWatchTimer = null;
     document.querySelectorAll('[data-byebot-id]').forEach(clearCard);
     document.getElementById('byebot-bar')?.remove();
     document.getElementById('byebot-community')?.remove();
@@ -171,6 +179,39 @@
     return id && /^[\w-]{11}$/.test(id) ? id : null;
   }
 
+  const isMobileHost = () => location.hostname === 'm.youtube.com';
+
+  function isElementHidden(el) {
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (cur.hasAttribute('hidden')) return true;
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden') return true;
+    }
+    return false;
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected || isElementHidden(el)) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return true;
+    // Wrapper / custom elements (display: contents or inline) can report 0x0 even when visible children render.
+    for (const child of el.querySelectorAll('button, a, yt-icon, svg, video, img, #player, #actions, #like-button, like-button-view-model, toggle-button-view-model, reel-action-bar-view-model, [role="button"]')) {
+      if (isElementHidden(child)) continue;
+      const cr = child.getBoundingClientRect();
+      if (cr.width > 0 && cr.height > 0) return true;
+    }
+    return false;
+  }
+
+  function firstVisible(selectors, root = document) {
+    for (const sel of selectors) {
+      for (const node of root.querySelectorAll(sel)) {
+        if (isVisible(node)) return node;
+      }
+    }
+    return null;
+  }
+
   /** Channel and video identified by a card (either may be missing). */
   function cardInfo(card) {
     let channelId = null;
@@ -179,12 +220,13 @@
       if (channelId) break;
     }
     let videoId = null;
-    let short = card.matches('ytm-shorts-lockup-view-model, ytd-reel-item-renderer, ytm-reel-item-renderer')
+    let short = card.matches('ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2, ytd-reel-item-renderer, ytm-reel-item-renderer')
       || Boolean(card.querySelector('[data-style="SHORTS"]'));
     for (const a of card.querySelectorAll(VIDEO_LINK)) {
       videoId = videoFromHref(a.getAttribute('href'));
       if (videoId) { short = short || a.getAttribute('href').includes('/shorts/'); break; }
     }
+    if (!channelId && videoId) channelId = channelPageId();
     return { channelId, videoId, short };
   }
 
@@ -321,8 +363,7 @@
   function findMenuBtn(root) {
     if (!root) return null;
     for (const b of root.querySelectorAll(MENU_BTN)) {
-      const r = b.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) return b;
+      if (isVisible(b)) return b;
     }
     return null;
   }
@@ -375,6 +416,8 @@
   function openVisibleDropdown() {
     for (const dd of document.querySelectorAll(MENU_CONTAINERS)) {
       if (dd.hasAttribute('hidden') || dd.getAttribute('aria-hidden') === 'true') continue;
+      const st = getComputedStyle(dd);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
       const r = dd.getBoundingClientRect();
       if (r.width >= 50 && r.height >= 50) return dd;
     }
@@ -537,15 +580,16 @@
   }
 
   /** Shorts follow their own setting: skip -> hide the card, mark -> badge only, off -> nothing. */
-  const effMode = (info) => (info.short ? { skip: 'hide', mark: 'mark', off: 'off' }[shortsMode] ?? 'mark' : mode);
+  const effMode = (info) => (info.short ? { skip: 'hide', mark: 'mark', off: 'off' }[shortsMode] ?? 'hide' : mode);
 
   // ---- badge ------------------------------------------------------------
   /** 'human' = judged human, 'bot' = judged AI, 'maybe' = channel flagged but this video not judged yet. */
-  function badgeState({ channelId, videoId }) {
+  function badgeState({ channelId, channelIds, videoId }) {
     const v = videoId ? vidCache.get(videoId)?.label : undefined;
     if (v === 'human') return 'human';
     if (v === 'bot') return 'bot';
-    return channelId && chCache.get(channelId)?.label === 'bot' ? 'maybe' : null;
+    const ids = channelIds?.length ? channelIds : (channelId ? [channelId] : []);
+    return ids.some((id) => chCache.get(id)?.label === 'bot') ? 'maybe' : null;
   }
 
   function removeBadge(card) {
@@ -578,11 +622,12 @@
   }
 
   /** Hidden when its video is judged AI, or its channel is flagged and the video isn't judged human. */
-  function isFlagged({ channelId, videoId }) {
+  function isFlagged({ channelId, channelIds, videoId }) {
     const v = videoId ? vidCache.get(videoId)?.label : undefined;
     if (v === 'bot') return true;
     if (v === 'human') return false;
-    return !!channelId && chCache.get(channelId)?.label === 'bot';
+    const ids = channelIds?.length ? channelIds : (channelId ? [channelId] : []);
+    return ids.some((id) => chCache.get(id)?.label === 'bot');
   }
 
   function applyCard(card, info) {
@@ -626,10 +671,15 @@
       applyCard(card, info);
     }
     const shortId = shortsPageId();
+    syncShortsWatcher(Boolean(shortId));
     if (shortId) {
-      const sc = reelChannel(activeReel());
+      const reel = activeReel();
+      const scList = reelChannels(reel, shortId);
       if (!fresh(vidCache.get(shortId)) && !pending.has('v:' + shortId)) wantVid.add(shortId);
-      if (sc && !fresh(chCache.get(sc)) && !pending.has('c:' + sc)) wantCh.add(sc);
+      for (const sc of scList) {
+        if (!fresh(chCache.get(sc)) && !pending.has('c:' + sc)) wantCh.add(sc);
+      }
+      if (!scList.length) resolveShortChannel(shortId);
     }
     const pageCh = channelPageId();
     const pageEntry = pageCh && chCache.get(pageCh);
@@ -761,30 +811,43 @@
   }
 
   function watchContext() {
-    const desktopOwner = document.querySelector('ytd-watch-metadata #owner') ?? document.querySelector('#owner');
-    if (desktopOwner && !desktopOwner.closest('[hidden]')) {
-      const link = desktopOwner.querySelector('ytd-channel-name a, a[href*="/@"], a[href*="/channel/UC"]');
-      const sub = desktopOwner.querySelector('#subscribe-button') ?? document.querySelector('ytd-watch-metadata #subscribe-button');
+    const desktopOwner = firstVisible(['ytd-watch-metadata #owner', '#owner']);
+    if (desktopOwner) {
+      let link = null;
+      for (const sel of ['ytd-channel-name a[href*="/@"], ytd-channel-name a[href*="/channel/UC"]', 'a[href*="/@"], a[href*="/channel/UC"]']) {
+        link = desktopOwner.querySelector(sel);
+        if (link) break;
+      }
+      const sub = firstVisible(['#subscribe-button', 'yt-subscribe-button-view-model'], desktopOwner)
+        ?? firstVisible(['ytd-watch-metadata #subscribe-button']);
+      const anchor = sub && (desktopOwner.contains(sub) || isVisible(sub)) ? sub : null;
       return {
         owner: desktopOwner,
         channelId: link ? idFromHref(link.getAttribute('href')) : null,
         sub,
-        anchor: sub,
-        communityAnchor: document.querySelector('ytd-watch-metadata #top-row') ?? desktopOwner,
+        anchor,
+        communityAnchor: firstVisible(['ytd-watch-metadata #top-row']) ?? desktopOwner,
         mobile: false,
       };
     }
-    const mobileMeta = document.querySelector('ytm-slim-video-metadata-section-renderer, ytm-slim-owner-renderer');
-    if (mobileMeta && !mobileMeta.closest('[hidden]')) {
-      const link = mobileMeta.querySelector('a.slim-video-owner-icon, a[href*="/@"], a[href*="/channel/UC"]');
-      const actionBar = mobileMeta.querySelector('ytm-slim-video-action-bar-renderer');
-      const actionsRow = mobileMeta.querySelector('.slim-video-action-bar-actions');
-      const mobileSub = actionsRow?.querySelector('.slim-subscribe-button, ytm-subscribe-button-renderer');
+    const mobileMeta = firstVisible(['ytm-slim-video-metadata-section-renderer', 'ytm-slim-owner-renderer']);
+    if (mobileMeta) {
+      let link = null;
+      for (const sel of ['a.slim-video-owner-icon', 'a[href*="/@"], a[href*="/channel/UC"]']) {
+        link = mobileMeta.querySelector(sel);
+        if (link) break;
+      }
+      const actionBar = firstVisible(['ytm-slim-video-action-bar-renderer'], mobileMeta)
+        ?? mobileMeta.querySelector('ytm-slim-video-action-bar-renderer');
+      const actionsRow = firstVisible(['.slim-video-action-bar-actions'], mobileMeta)
+        ?? mobileMeta.querySelector('.slim-video-action-bar-actions');
+      const mobileSub = firstVisible(['.slim-subscribe-button', 'ytm-subscribe-button-renderer'], actionsRow ?? mobileMeta);
+      const firstRowChild = actionsRow?.firstElementChild && isVisible(actionsRow.firstElementChild) ? actionsRow.firstElementChild : null;
       return {
         owner: actionsRow ?? mobileMeta,
         channelId: link ? idFromHref(link.getAttribute('href')) : null,
         sub: mobileSub ?? null,
-        anchor: mobileSub ?? (actionsRow?.firstElementChild ?? actionBar ?? mobileMeta),
+        anchor: mobileSub ?? firstRowChild ?? null,
         communityAnchor: actionBar ?? mobileMeta,
         mobile: true,
       };
@@ -872,47 +935,216 @@
 
   // ---- Shorts player ----------------------------------------------------
   const shortsPageId = () => location.pathname.match(/^\/shorts\/([\w-]{11})/)?.[1] ?? null;
-  function activeReel() {
-    const active = document.querySelector('ytd-reel-video-renderer[is-active], ytm-reel-video-renderer[is-active]');
-    if (active) return active;
-    const candidates = document.querySelectorAll('ytd-reel-video-renderer, ytm-reel-video-renderer, ytm-reel-player-overlay-renderer, shorts-page');
-    let fallback = null;
-    for (const c of candidates) {
-      if (c.closest('[hidden]')) continue;
-      const probe = c.querySelector('like-button-view-model, #like-button, reel-action-bar-view-model') ?? c;
-      const r = probe.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) continue;
-      if (!fallback) fallback = c;
-      if (r.top >= -20 && r.bottom <= window.innerHeight + 20 && r.left >= -20 && r.right <= window.innerWidth + 20) return c;
+
+  function syncShortsWatcher(active) {
+    if (active && !shortsWatchTimer) {
+      shortsWatchTimer = setInterval(() => {
+        if (!alive()) return shutdown();
+        if (!shortsPageId()) return syncShortsWatcher(false);
+        if (location.href !== lastHref) {
+          lastHref = location.href;
+          scheduleScan(true);
+        }
+      }, 300);
+    } else if (!active && shortsWatchTimer) {
+      clearInterval(shortsWatchTimer);
+      shortsWatchTimer = null;
     }
-    return fallback;
-  }
-  function reelChannel(reel) {
-    if (!reel) return null;
-    const a = reel.querySelector('yt-reel-channel-bar-view-model a[href*="/@"], ytm-reel-channel-bar-view-model a[href*="/@"], a[href*="/@"], a[href*="/channel/UC"]');
-    if (a) return idFromHref(a.getAttribute('href'));
-    const txt = reel.querySelector('yt-reel-channel-bar-view-model a, ytm-reel-channel-bar-view-model a')?.textContent?.trim();
-    return txt && /^@[\p{L}\p{N}._-]{3,30}$/u.test(txt) ? txt.toLowerCase() : null;
   }
 
-  let skippedFor = null;
+  function bestVisibleCandidate(selectorGroups) {
+    let best = null;
+    let bestArea = -1;
+    for (const sel of selectorGroups) {
+      for (const c of document.querySelectorAll(sel)) {
+        if (!isVisible(c)) continue;
+        const probe = firstVisible(['like-button-view-model', '#like-button', 'reel-action-bar-view-model'], c) ?? c;
+        let r = probe.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) {
+          const btn = probe.querySelector('button, [role="button"]');
+          if (btn) r = btn.getBoundingClientRect();
+        }
+        const w = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
+        const h = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
+        const area = w * h;
+        if (area > bestArea) { bestArea = area; best = c; }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  function activeReel() {
+    if (isMobileHost()) {
+      for (const active of document.querySelectorAll('ytm-reel-video-renderer[is-active]')) {
+        if (isVisible(active)) return active;
+      }
+      return bestVisibleCandidate([
+        'ytm-reel-video-renderer, ytm-reel-player-overlay-renderer',
+        'shorts-video, shorts-page',
+      ]);
+    }
+    for (const active of document.querySelectorAll('ytd-reel-video-renderer[is-active]')) {
+      if (isVisible(active)) return active;
+    }
+    return bestVisibleCandidate([
+      'ytd-reel-video-renderer, ytd-reel-player-overlay-renderer',
+      'ytd-shorts',
+    ]);
+  }
+
+  const REEL_CHANNEL_BAR_SELECTORS = [
+    'yt-reel-channel-bar-view-model',
+    'ytm-reel-channel-bar-view-model',
+    'ytd-reel-player-header-renderer',
+    'reel-player-header-renderer',
+    'yt-reel-metapanel-view-model ytd-channel-name',
+    'ytd-channel-name',
+  ];
+  const HANDLE_TOKEN_RE = /@[\p{L}\p{N}._-]{3,30}/u;
+  const shortChannelCache = new Map(); // videoId -> channelId | null
+  const shortChannelPending = new Set();
+
+  function collectChannelIdsFromRoot(root) {
+    const found = new Set();
+    if (!root) return found;
+    for (const a of root.querySelectorAll(CHANNEL_LINK)) {
+      const id = idFromHref(a.getAttribute('href'));
+      if (id) found.add(id);
+    }
+    for (const node of root.querySelectorAll('a, span, yt-formatted-string, [role="text"]')) {
+      const txt = node.textContent?.trim();
+      if (!txt) continue;
+      const m = txt.match(HANDLE_TOKEN_RE);
+      if (m && txt === m[0]) found.add(m[0].toLowerCase());
+    }
+    return found;
+  }
+
+  function shortsScope(reel) {
+    return reel?.closest?.(isMobileHost() ? 'shorts-video, shorts-page' : 'ytd-shorts') ?? null;
+  }
+
+  function shortsOverlay(scope) {
+    if (!scope) return null;
+    return firstVisible(
+      isMobileHost()
+        ? ['ytm-reel-player-overlay-renderer', 'reel-action-bar-view-model']
+        : ['ytd-reel-player-overlay-renderer', 'reel-action-bar-view-model', '#actions'],
+      scope,
+    );
+  }
+
+  function reelChannels(reel, videoId = shortsPageId()) {
+    const ids = new Set();
+    const searchRoots = [];
+    if (reel) searchRoots.push(reel);
+    const scope = shortsScope(reel) ?? document;
+    const overlay = firstVisible(
+      isMobileHost()
+        ? ['ytm-reel-player-overlay-renderer', 'ytm-reel-channel-bar-view-model']
+        : ['ytd-reel-player-overlay-renderer', 'yt-reel-metapanel-view-model'],
+      scope,
+    );
+    if (overlay && !searchRoots.includes(overlay)) searchRoots.push(overlay);
+
+    for (const root of searchRoots) {
+      for (const sel of REEL_CHANNEL_BAR_SELECTORS) {
+        const bars = [...root.querySelectorAll(sel)];
+        const visibleBars = bars.filter(isVisible);
+        for (const bar of (visibleBars.length ? visibleBars : bars)) {
+          for (const id of collectChannelIdsFromRoot(bar)) ids.add(id);
+        }
+        if (ids.size) break;
+      }
+      if (ids.size) break;
+    }
+
+    if (!ids.size && reel) {
+      for (const a of reel.querySelectorAll(CHANNEL_LINK)) {
+        if (a.closest('#comments, ytd-comments, ytm-comment-section-renderer')) continue;
+        const id = idFromHref(a.getAttribute('href'));
+        if (id) ids.add(id);
+      }
+    }
+
+    if (!ids.size && videoId) {
+      const resolved = shortChannelCache.get(videoId);
+      if (resolved) ids.add(resolved);
+    }
+    return [...ids];
+  }
+
+  const reelChannel = (reel, videoId = shortsPageId()) => reelChannels(reel, videoId)[0] ?? null;
+
+  function resolveShortChannel(videoId) {
+    if (!videoId || shortChannelCache.has(videoId) || shortChannelPending.has(videoId)) return;
+    shortChannelPending.add(videoId);
+    const url = `/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`;
+    fetch(url)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        const ch = data?.author_url ? idFromHref(data.author_url) : null;
+        shortChannelCache.set(videoId, ch);
+        if (ch && shortsPageId() === videoId) scheduleScan(true);
+      })
+      .catch(() => { shortChannelCache.set(videoId, null); })
+      .finally(() => { shortChannelPending.delete(videoId); });
+  }
+
+  const NEXT_SHORT_BTN = [
+    '#navigation-button-down button',
+    '.reel-next-button button',
+    'button[aria-label*="Next" i]',
+    'button[aria-label*="Siguiente" i]',
+    'button[aria-label*="Próximo" i]',
+    'button[aria-label*="Suivant" i]',
+    'button[aria-label*="अगला" i]',
+  ];
+  let skipState = { videoId: null, count: 0, lastAt: 0, toasted: false };
   let deferSkip = false;
 
-  function maybeSkipShort(videoId, channelId) {
-    if (deferSkip || shortsMode !== 'skip' || skippedFor === videoId || shownAnyway.has(videoId)) return;
-    if (!isFlagged({ channelId, videoId })) return;
-    const isMobile = location.hostname === 'm.youtube.com';
+  function findNextShortBtn() {
+    for (const sel of NEXT_SHORT_BTN) {
+      for (const b of document.querySelectorAll(sel)) {
+        if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && isVisible(b)) return b;
+      }
+    }
+    return null;
+  }
+
+  function maybeSkipShort(videoId, channelIds) {
+    if (deferSkip || shortsMode !== 'skip' || shownAnyway.has(videoId)) return;
+    if (!isFlagged({ channelIds, videoId })) return;
+    const now = Date.now();
+    if (skipState.videoId !== videoId) {
+      skipState = { videoId, count: 0, lastAt: 0, toasted: false };
+    }
+    if (skipState.count >= 4 || now - skipState.lastAt < 350) return;
+    skipState.count += 1;
+    skipState.lastAt = now;
+
+    const isMobile = isMobileHost();
     const skippedMsg = tr(isMobile ? 'shortsSkippedMobile' : 'shortsSkipped');
-    const btn = document.querySelector('#navigation-button-down button, button[aria-label*="Next" i], button[aria-label*="Siguiente" i], .reel-next-button button');
-    if (btn && !btn.disabled) {
-      skippedFor = videoId;
+    const btn = findNextShortBtn();
+    if (btn) {
       btn.click();
-      toast(skippedMsg);
-    } else if (isMobile) {
-      skippedFor = videoId;
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
+    } else {
+      const target = document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : (firstVisible(['ytd-shorts', 'shorts-page']) ?? document);
+      for (const type of ['keydown', 'keyup']) {
+        target.dispatchEvent(new KeyboardEvent(type, { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true, composed: true }));
+      }
+    }
+    if (!skipState.toasted) {
+      skipState.toasted = true;
       toast(skippedMsg);
     }
+    clearTimeout(skipRetryTimer);
+    skipRetryTimer = setTimeout(() => {
+      if (alive() && shortsPageId() === videoId) scheduleScan(true);
+    }, 400);
   }
 
 
@@ -932,7 +1164,7 @@
       return wrap;
     };
     const reportItem = item('report', 'maybe', () => onReportClick(videoId, getChannel, () => {
-      if (location.hostname === 'm.youtube.com') return null;
+      if (isMobileHost()) return null;
       const reel = activeReel();
       return { container: reel, menuBtn: findMenuBtn(reel), isShort: true };
     }));
@@ -968,26 +1200,52 @@
 
     // Small pip on the report button: the overall verdict (IA / human / possibly AI).
     const pip = report.querySelector('.byebot-short-pip');
-    const sc = reelChannel(activeReel());
-    const state = shortsMode === 'off' ? null : badgeState({ channelId: sc, videoId: id });
+    const scList = reelChannels(activeReel(), id);
+    const state = shortsMode === 'off' ? null : badgeState({ channelIds: scList, videoId: id });
     pip.className = state ? `byebot-short-pip byebot-badge-${state}` : 'byebot-short-pip';
     pip.textContent = state === 'bot' ? 'IA' : state === 'human' ? '✓' : state === 'maybe' ? '!' : '';
-    const isTeamBan = state === 'maybe' && sc && chCache.get(sc)?.stats?.manual;
+    const isTeamBan = state === 'maybe' && scList.some((sc) => chCache.get(sc)?.stats?.manual);
     if (state) report.title += `\n${tr(state === 'human' ? 'badgeHuman' : state === 'bot' ? 'badgeBot' : isTeamBan ? 'badgeMaybeTeam' : 'badgeMaybe')}`;
   }
+
+  const SHORT_LIKE_DESKTOP = [
+    '#actions > #like-button',
+    '#actions > ytd-like-button-renderer',
+    'reel-action-bar-view-model > like-button-view-model',
+    'reel-action-bar-view-model > toggle-button-view-model',
+    'reel-action-bar-view-model > button-view-model',
+    '#like-button',
+    'like-button-view-model',
+    'ytd-like-button-renderer',
+  ];
+  const SHORT_LIKE_MOBILE = [
+    'reel-action-bar-view-model > like-button-view-model',
+    'reel-action-bar-view-model > toggle-button-view-model',
+    'reel-action-bar-view-model > ytm-toggle-button-renderer',
+    '#like-button',
+    'like-button-view-model',
+    'ytm-like-button-renderer',
+    'reel-action-bar-view-model ytm-toggle-button-renderer',
+    '.reel-player-overlay-actions button',
+  ];
 
   function renderShortsUi() {
     const videoId = shortsPageId();
     const reel = activeReel();
     if (!videoId || !reel) return removeBar();
-    maybeSkipShort(videoId, reelChannel(reel));
+    maybeSkipShort(videoId, reelChannels(reel, videoId));
 
     const old = document.getElementById('byebot-short');
-    if (old?.isConnected && old.dataset.video === videoId && reel.contains(old)) return updateShortButtons();
+    const scope = shortsScope(reel);
+    if (old?.isConnected && old.dataset.video === videoId && isVisible(old) && (reel.contains(old) || (scope && scope.contains(old)))) {
+      return updateShortButtons();
+    }
     removeBar();
-    const like = reel.querySelector('like-button-view-model, #like-button, ytm-like-button-renderer, reel-action-bar-view-model ytm-toggle-button-renderer, .reel-player-overlay-actions button');
+    const selectors = isMobileHost() ? SHORT_LIKE_MOBILE : SHORT_LIKE_DESKTOP;
+    const overlay = shortsOverlay(scope);
+    const like = firstVisible(selectors, reel) ?? (overlay ? firstVisible(selectors, overlay) : null);
     if (!like) return; // action bar not rendered yet; a later scan will retry
-    like.before(makeShortButtons(videoId, () => reelChannel(activeReel())));
+    like.before(makeShortButtons(videoId, () => reelChannel(activeReel(), videoId)));
     updateShortButtons();
     loadMyVote(videoId);
     loadVideoStats(videoId);
@@ -1006,11 +1264,15 @@
     const ctx = watchContext();
     if (!ctx || !videoId || !/^[\w-]{11}$/.test(videoId)) return removeBar();
 
-    const { owner, channelId, sub, anchor, mobile } = ctx;
-    if (old?.isConnected && old.dataset.video === videoId && (!anchor || old.previousElementSibling === anchor)) return;
+    const { owner, channelId, anchor, mobile } = ctx;
+    if (old?.isConnected && isVisible(old) && old.dataset.video === videoId && (!anchor || old.previousElementSibling === anchor)) {
+      if (channelId && !old.dataset.channel) old.dataset.channel = channelId;
+      return;
+    }
     removeBar();
 
-    const bar = makeBar(videoId, () => channelId);
+    const bar = makeBar(videoId, () => bar.dataset.channel || watchContext()?.channelId || null);
+    if (channelId) bar.dataset.channel = channelId;
     if (mobile) bar.classList.add('byebot-mobile-bar');
     if (anchor) anchor.after(bar);
     else owner.append(bar);
@@ -1021,7 +1283,28 @@
   }
 
   // ---- three-dot menu: add "Report" / "Human" -----------------------------
-  const MENU_BTN = '.ytLockupMetadataViewModelMenuButton button, .shortsLockupViewModelHostOutsideMetadataMenu button, #menu-button button, ytd-menu-renderer button, ytd-menu-renderer yt-icon-button, ytm-menu button, ytm-menu-renderer button, .YtmCompactMediaItemMenu button, .media-item-menu button, ytm-reel-player-overlay-renderer ytm-bottom-sheet-renderer button, ytm-video-with-context-renderer button[aria-haspopup="menu"], ytm-reel-video-renderer button[aria-haspopup="menu"]';
+  const MENU_BTN = [
+    '.ytLockupMetadataViewModelMenuButton button',
+    '.yt-lockup-metadata-view-model__menu-button button',
+    'yt-lockup-metadata-view-model button-view-model button',
+    '.shortsLockupViewModelHostOutsideMetadataMenu button',
+    '.shortsLockupViewModelHostMetadataMenu button',
+    'ytm-shorts-lockup-view-model-v2 button-view-model button',
+    '#menu-button button',
+    'ytd-menu-renderer button',
+    'ytd-menu-renderer yt-icon-button',
+    'ytm-menu button',
+    'ytm-menu-renderer button',
+    '.YtmCompactMediaItemMenu button',
+    '.media-item-menu button',
+    'ytm-reel-player-overlay-renderer ytm-bottom-sheet-renderer button',
+    'ytd-reel-player-overlay-renderer button[aria-haspopup="menu"]',
+    'ytm-video-with-context-renderer button[aria-haspopup="menu"]',
+    'ytm-reel-video-renderer button[aria-haspopup="menu"]',
+    'yt-lockup-view-model button[aria-haspopup="menu"]',
+    'ytm-shorts-lockup-view-model button[aria-haspopup="menu"]',
+    'ytd-rich-item-renderer button[aria-haspopup="menu"]',
+  ].join(', ');
   const MENU_CONTAINERS = 'tp-yt-iron-dropdown, ytd-popup-container yt-sheet-view-model, bottom-sheet-container:not([hidden]), .bottom-sheet-container:not([hidden])';
   const MENU_LISTS = 'yt-list-view-model, tp-yt-paper-listbox#items, ytd-menu-popup-renderer #items, ytm-menu-popup-renderer, .bottom-sheet-media-menu, ytm-bottom-sheet-renderer [role="menu"]';
   const MENU_ITEMS = 'yt-list-item-view-model, ytd-menu-service-item-renderer, tp-yt-paper-item, ytm-menu-item, ytm-menu-service-item-renderer, [role="menuitem"]';
@@ -1039,12 +1322,17 @@
       target = { videoId: info.videoId, channelId: info.channelId, container: card, menuBtn: btn };
     } else if (btn.closest('ytd-watch-metadata, ytm-slim-video-metadata-section-renderer, ytm-slim-video-action-bar-renderer') && location.pathname === '/watch') {
       const link = document.querySelector('ytd-watch-metadata #owner ytd-channel-name a, ytm-slim-video-metadata-section-renderer a.slim-video-owner-icon, ytm-slim-video-metadata-section-renderer a[href*="/@"], ytm-slim-video-metadata-section-renderer a[href*="/channel/UC"]');
-      target = { videoId: new URLSearchParams(location.search).get('v'), channelId: link ? idFromHref(link.getAttribute('href')) : null, container: null, menuBtn: null };
-    } else if (btn.closest('ytd-reel-video-renderer, ytm-reel-video-renderer, ytm-reel-player-overlay-renderer, shorts-video, shorts-page')) {
+      target = { videoId: new URLSearchParams(location.search).get('v'), channelId: (link ? idFromHref(link.getAttribute('href')) : null) ?? watchContext()?.channelId ?? null, container: null, menuBtn: null };
+    } else if (btn.closest('ytd-reel-video-renderer, ytm-reel-video-renderer, ytd-reel-player-overlay-renderer, ytm-reel-player-overlay-renderer, shorts-video, shorts-page')) {
       const reel = activeReel();
-      target = { videoId: shortsPageId(), channelId: reelChannel(reel), container: reel, menuBtn: btn, isShort: true };
+      const shortId = shortsPageId();
+      target = { videoId: shortId, channelId: reelChannel(reel, shortId), container: reel, menuBtn: btn, isShort: true };
     }
     menuTarget = target?.videoId ? { ...target, ts: Date.now() } : null;
+    if (menuTarget) {
+      setTimeout(() => alive() && injectMenuItems(), 30);
+      setTimeout(() => alive() && injectMenuItems(), 140);
+    }
   }
   document.addEventListener('click', onMenuOpenClick, true);
 
@@ -1081,7 +1369,7 @@
       e.stopPropagation();
       closeMenu();
       const getChannel = () => target.channelId;
-      const src = (target.isShort && location.hostname === 'm.youtube.com')
+      const src = (target.isShort && isMobileHost())
         ? null
         : { container: target.container, menuBtn: target.menuBtn, isShort: Boolean(target.isShort) };
       if (kind === 'report') await onReportClick(target.videoId, getChannel, src);
@@ -1096,6 +1384,8 @@
     if (suppressMenuInject || !menuTarget || Date.now() - menuTarget.ts > 6000) return;
     for (const dd of document.querySelectorAll(MENU_CONTAINERS)) {
       if (dd.hasAttribute('hidden') || dd.getAttribute('aria-hidden') === 'true') continue;
+      const st = getComputedStyle(dd);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
       const r = dd.getBoundingClientRect();
       if (r.width < 50 || r.height < 50 || dd.querySelector('.byebot-menu-item')) continue; // closed, or already done
       const list = dd.querySelector(MENU_LISTS);
@@ -1119,8 +1409,8 @@
   api.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !alive()) return;
     if (changes.shortsMode) {
-      shortsMode = changes.shortsMode.newValue ?? 'mark';
-      skippedFor = null;
+      shortsMode = changes.shortsMode.newValue ?? 'skip';
+      skipState = { videoId: null, count: 0, lastAt: 0, toasted: false };
       document.querySelectorAll('[data-byebot-id]').forEach(clearCard);
       updateShortButtons();
       scheduleScan(true);
@@ -1145,16 +1435,33 @@
 
   api.storage.local.get(['mode', 'shortsMode', 'dontRecommend', 'session', CACHE_KEY]).then(({ mode: m, shortsMode: sm, dontRecommend: dr, session: s, [CACHE_KEY]: saved }) => {
     mode = m ?? 'hide';
-    shortsMode = sm ?? 'mark';
+    shortsMode = sm ?? 'skip';
     dontRecommend = dr ?? true;
     signedInCached = Boolean(s && s.expiresAt >= Date.now() / 1000);
     for (const [k, [label, ts, stats]] of Object.entries(saved?.ch ?? {})) chCache.set(k, { label, ts, stats });
     for (const [k, [label, ts]] of Object.entries(saved?.vid ?? {})) vidCache.set(k, { label, ts });
-    observer = new MutationObserver(() => scheduleScan());
-    observer.observe(document.body, { childList: true, subtree: true });
-    navHandler = () => scheduleScan(true);
+    observer = new MutationObserver(() => {
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        scheduleScan(true);
+      } else {
+        scheduleScan();
+      }
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden', 'is-active', 'disabled', 'aria-hidden', 'opened'],
+    });
+    navHandler = () => {
+      lastHref = location.href;
+      scheduleScan(true);
+    };
     document.addEventListener('yt-navigate-finish', navHandler);
+    document.addEventListener('yt-page-data-updated', navHandler);
     window.addEventListener('state-navigateend', navHandler);
+    window.addEventListener('popstate', navHandler);
     scheduleScan(true);
   }).catch(() => shutdown());
 })();
