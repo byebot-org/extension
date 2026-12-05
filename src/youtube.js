@@ -363,6 +363,7 @@
   function findMenuBtn(root) {
     if (!root) return null;
     for (const b of root.querySelectorAll(MENU_BTN)) {
+      if (b.closest(SHORTS_IGNORE_ANCESTORS)) continue;
       if (isVisible(b)) return b;
     }
     return null;
@@ -671,6 +672,7 @@
       applyCard(card, info);
     }
     const shortId = shortsPageId();
+    trackShortChange(shortId);
     syncShortsWatcher(Boolean(shortId));
     if (shortId) {
       const reel = activeReel();
@@ -952,13 +954,35 @@
     }
   }
 
+  const SHORTS_IGNORE_ANCESTORS = [
+    'ytd-engagement-panel-section-list-renderer',
+    'ytm-engagement-panel-section-list-renderer',
+    '#anchored-panel',
+    '#comments',
+    'ytd-comments',
+    'ytd-comment-thread-renderer',
+    'ytd-comment-view-model',
+    'ytm-comment-section-renderer',
+  ].join(', ');
+
+  function firstVisibleShortEl(selectors, root = document) {
+    if (!root) return null;
+    for (const sel of selectors) {
+      for (const node of root.querySelectorAll(sel)) {
+        if (node.closest(SHORTS_IGNORE_ANCESTORS)) continue;
+        if (isVisible(node)) return node;
+      }
+    }
+    return null;
+  }
+
   function bestVisibleCandidate(selectorGroups) {
     let best = null;
     let bestArea = -1;
     for (const sel of selectorGroups) {
       for (const c of document.querySelectorAll(sel)) {
-        if (!isVisible(c)) continue;
-        const probe = firstVisible(['like-button-view-model', '#like-button', 'reel-action-bar-view-model'], c) ?? c;
+        if (c.closest(SHORTS_IGNORE_ANCESTORS) || !isVisible(c)) continue;
+        const probe = firstVisibleShortEl(['like-button-view-model', '#like-button', 'reel-action-bar-view-model'], c) ?? c;
         let r = probe.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) {
           const btn = probe.querySelector('button, [role="button"]');
@@ -1027,7 +1051,7 @@
 
   function shortsOverlay(scope) {
     if (!scope) return null;
-    return firstVisible(
+    return firstVisibleShortEl(
       isMobileHost()
         ? ['ytm-reel-player-overlay-renderer', 'reel-action-bar-view-model']
         : ['ytd-reel-player-overlay-renderer', 'reel-action-bar-view-model', '#actions'],
@@ -1040,7 +1064,7 @@
     const searchRoots = [];
     if (reel) searchRoots.push(reel);
     const scope = shortsScope(reel) ?? document;
-    const overlay = firstVisible(
+    const overlay = firstVisibleShortEl(
       isMobileHost()
         ? ['ytm-reel-player-overlay-renderer', 'ytm-reel-channel-bar-view-model']
         : ['ytd-reel-player-overlay-renderer', 'yt-reel-metapanel-view-model'],
@@ -1050,7 +1074,7 @@
 
     for (const root of searchRoots) {
       for (const sel of REEL_CHANNEL_BAR_SELECTORS) {
-        const bars = [...root.querySelectorAll(sel)];
+        const bars = [...root.querySelectorAll(sel)].filter((b) => !b.closest(SHORTS_IGNORE_ANCESTORS));
         const visibleBars = bars.filter(isVisible);
         for (const bar of (visibleBars.length ? visibleBars : bars)) {
           for (const id of collectChannelIdsFromRoot(bar)) ids.add(id);
@@ -1062,7 +1086,7 @@
 
     if (!ids.size && reel) {
       for (const a of reel.querySelectorAll(CHANNEL_LINK)) {
-        if (a.closest('#comments, ytd-comments, ytm-comment-section-renderer')) continue;
+        if (a.closest(SHORTS_IGNORE_ANCESTORS)) continue;
         const id = idFromHref(a.getAttribute('href'));
         if (id) ids.add(id);
       }
@@ -1101,28 +1125,97 @@
     'button[aria-label*="Suivant" i]',
     'button[aria-label*="अगला" i]',
   ];
+  let currentShortId = null;
+  let shortEnteredAt = 0;
+  let lastSkipTriggeredAt = 0;
+  let lastSkippedChannels = new Set();
   let skipState = { videoId: null, count: 0, lastAt: 0, toasted: false };
   let deferSkip = false;
+
+  function trackShortChange(videoId) {
+    if (videoId !== currentShortId) {
+      currentShortId = videoId;
+      shortEnteredAt = videoId ? Date.now() : 0;
+      clearTimeout(skipRetryTimer);
+      skipRetryTimer = null;
+    }
+  }
+
+  function reelHasOtherVideo(reel, videoId) {
+    if (!reel || !videoId) return false;
+    for (const a of reel.querySelectorAll('a.ytp-title-link[href*="watch?v="], a[href*="/shorts/"]')) {
+      if (a.closest(SHORTS_IGNORE_ANCESTORS)) continue;
+      const vid = videoFromHref(a.getAttribute('href'));
+      if (vid && vid !== videoId) return true;
+    }
+    return false;
+  }
 
   function findNextShortBtn() {
     for (const sel of NEXT_SHORT_BTN) {
       for (const b of document.querySelectorAll(sel)) {
+        if (b.closest(SHORTS_IGNORE_ANCESTORS)) continue;
         if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && isVisible(b)) return b;
       }
     }
     return null;
   }
 
-  function maybeSkipShort(videoId, channelIds) {
+  function maybeSkipShort(videoId, reel) {
     if (deferSkip || shortsMode !== 'skip' || shownAnyway.has(videoId)) return;
-    if (!isFlagged({ channelIds, videoId })) return;
+    trackShortChange(videoId);
     const now = Date.now();
+
+    // Wait for smooth-scroll transition after a previous skip (900ms) and brief DOM rebind settle (250ms).
+    const settleMs = Math.max(
+      lastSkipTriggeredAt > 0 ? 900 - (now - lastSkipTriggeredAt) : 0,
+      shortEnteredAt > 0 ? 250 - (now - shortEnteredAt) : 0,
+    );
+    if (settleMs > 0) {
+      clearTimeout(skipRetryTimer);
+      skipRetryTimer = setTimeout(() => {
+        if (alive() && shortsPageId() === videoId) scheduleScan(true);
+      }, settleMs + 30);
+      return;
+    }
+
+    if (reelHasOtherVideo(reel, videoId)) {
+      clearTimeout(skipRetryTimer);
+      skipRetryTimer = setTimeout(() => {
+        if (alive() && shortsPageId() === videoId) scheduleScan(true);
+      }, 200);
+      return;
+    }
+
+    const domChannels = reelChannels(reel, videoId);
+    let candidateChannels = domChannels;
+    const recentlySkippedSameChannel =
+      lastSkipTriggeredAt > 0
+      && now - lastSkipTriggeredAt < 3000
+      && domChannels.length > 0
+      && domChannels.every((c) => lastSkippedChannels.has(c));
+
+    // If DOM still shows the channel we just skipped, confirm via oEmbed for `videoId` before skipping again.
+    if (recentlySkippedSameChannel && !shortChannelCache.has(videoId)) {
+      resolveShortChannel(videoId);
+      return;
+    }
+    if (shortChannelCache.has(videoId)) {
+      const verifiedCh = shortChannelCache.get(videoId);
+      candidateChannels = verifiedCh ? [verifiedCh] : [];
+    }
+
+    if (!isFlagged({ channelIds: candidateChannels, videoId })) return;
+
     if (skipState.videoId !== videoId) {
       skipState = { videoId, count: 0, lastAt: 0, toasted: false };
     }
-    if (skipState.count >= 4 || now - skipState.lastAt < 350) return;
+    // Wait 1300ms before retrying on the same videoId so YouTube's scroll animation finishes first.
+    if (skipState.count >= 3 || (skipState.lastAt > 0 && now - skipState.lastAt < 1300)) return;
     skipState.count += 1;
     skipState.lastAt = now;
+    lastSkipTriggeredAt = now;
+    lastSkippedChannels = new Set(candidateChannels);
 
     const isMobile = isMobileHost();
     const skippedMsg = tr(isMobile ? 'shortsSkippedMobile' : 'shortsSkipped');
@@ -1130,7 +1223,7 @@
     if (btn) {
       btn.click();
     } else {
-      const target = document.activeElement && document.activeElement !== document.body
+      const target = document.activeElement && document.activeElement !== document.body && !document.activeElement.closest?.(SHORTS_IGNORE_ANCESTORS)
         ? document.activeElement
         : (firstVisible(['ytd-shorts', 'shorts-page']) ?? document);
       for (const type of ['keydown', 'keyup']) {
@@ -1144,7 +1237,7 @@
     clearTimeout(skipRetryTimer);
     skipRetryTimer = setTimeout(() => {
       if (alive() && shortsPageId() === videoId) scheduleScan(true);
-    }, 400);
+    }, 1350);
   }
 
 
@@ -1209,12 +1302,14 @@
   }
 
   const SHORT_LIKE_DESKTOP = [
-    '#actions > #like-button',
-    '#actions > ytd-like-button-renderer',
+    'ytd-reel-player-overlay-renderer #actions > #like-button',
+    'ytd-reel-player-overlay-renderer #actions > ytd-like-button-renderer',
     'reel-action-bar-view-model > like-button-view-model',
     'reel-action-bar-view-model > toggle-button-view-model',
     'reel-action-bar-view-model > button-view-model',
-    '#like-button',
+    'ytd-reel-player-overlay-renderer #like-button',
+    'ytd-reel-player-overlay-renderer like-button-view-model',
+    '#actions > #like-button',
     'like-button-view-model',
     'ytd-like-button-renderer',
   ];
@@ -1233,17 +1328,23 @@
     const videoId = shortsPageId();
     const reel = activeReel();
     if (!videoId || !reel) return removeBar();
-    maybeSkipShort(videoId, reelChannels(reel, videoId));
+    maybeSkipShort(videoId, reel);
 
     const old = document.getElementById('byebot-short');
     const scope = shortsScope(reel);
-    if (old?.isConnected && old.dataset.video === videoId && isVisible(old) && (reel.contains(old) || (scope && scope.contains(old)))) {
+    if (
+      old?.isConnected
+      && !old.closest(SHORTS_IGNORE_ANCESTORS)
+      && old.dataset.video === videoId
+      && isVisible(old)
+      && (reel.contains(old) || (scope && scope.contains(old)))
+    ) {
       return updateShortButtons();
     }
     removeBar();
     const selectors = isMobileHost() ? SHORT_LIKE_MOBILE : SHORT_LIKE_DESKTOP;
     const overlay = shortsOverlay(scope);
-    const like = firstVisible(selectors, reel) ?? (overlay ? firstVisible(selectors, overlay) : null);
+    const like = firstVisibleShortEl(selectors, reel) ?? (overlay ? firstVisibleShortEl(selectors, overlay) : null);
     if (!like) return; // action bar not rendered yet; a later scan will retry
     like.before(makeShortButtons(videoId, () => reelChannel(activeReel(), videoId)));
     updateShortButtons();
@@ -1323,7 +1424,10 @@
     } else if (btn.closest('ytd-watch-metadata, ytm-slim-video-metadata-section-renderer, ytm-slim-video-action-bar-renderer') && location.pathname === '/watch') {
       const link = document.querySelector('ytd-watch-metadata #owner ytd-channel-name a, ytm-slim-video-metadata-section-renderer a.slim-video-owner-icon, ytm-slim-video-metadata-section-renderer a[href*="/@"], ytm-slim-video-metadata-section-renderer a[href*="/channel/UC"]');
       target = { videoId: new URLSearchParams(location.search).get('v'), channelId: (link ? idFromHref(link.getAttribute('href')) : null) ?? watchContext()?.channelId ?? null, container: null, menuBtn: null };
-    } else if (btn.closest('ytd-reel-video-renderer, ytm-reel-video-renderer, ytd-reel-player-overlay-renderer, ytm-reel-player-overlay-renderer, shorts-video, shorts-page')) {
+    } else if (
+      !btn.closest(SHORTS_IGNORE_ANCESTORS)
+      && btn.closest('ytd-reel-video-renderer, ytm-reel-video-renderer, ytd-reel-player-overlay-renderer, ytm-reel-player-overlay-renderer, shorts-video, shorts-page')
+    ) {
       const reel = activeReel();
       const shortId = shortsPageId();
       target = { videoId: shortId, channelId: reelChannel(reel, shortId), container: reel, menuBtn: btn, isShort: true };
